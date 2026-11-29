@@ -54,6 +54,7 @@ import prerna.auth.utils.SecurityAdminUtils;
 import prerna.auth.utils.SecurityEngineUtils;
 import prerna.auth.utils.SecurityModelUsageLimitUtils;
 import prerna.auth.utils.reactors.admin.AdminMyEnginesReactor;
+import prerna.engine.impl.SmssEditCopy;
 import prerna.graph.utility.MsGraphUtility;
 import prerna.io.connector.ms.MicrosoftGraphUserLookup;
 import prerna.om.Insight;
@@ -607,13 +608,17 @@ public class AdminEngineAuthorizationResource extends AbstractAdminResource {
 
 	/**
 	 * Saves new smss content for any engine, in admin mode, and opens the engine
-	 * again with it. The owner's endpoint is
+	 * again with it. A changed {@code ENGINE_DISPLAY_NAME} is saved to the security
+	 * database in admin mode too. The owner's endpoint is
 	 * {@code /e-<engineId>/updateSmssFile}.
 	 *
 	 * @param request the request, whose session holds the admin
-	 * @param form    {@code engineId} and {@code smss}, the new content of the file
-	 * @return 200 when the content is saved, 400 with the reason when it cannot
-	 *         be, and 403 for a user who is not an admin
+	 * @param form    {@code engineId}, {@code smss}, the new content of the file,
+	 *                and {@code smssHash}, the hash that came with the copy edited
+	 * @return 200 with the new {@code smssHash} when the content is saved, 400 with
+	 *         the reason when it cannot be, 403 for a user who is not an admin, and
+	 *         409 with {@code errorCode} {@code SMSS_CHANGED} when the smss changed
+	 *         since that copy was read
 	 */
 	@POST
 	@Produces("application/json")
@@ -622,12 +627,14 @@ public class AdminEngineAuthorizationResource extends AbstractAdminResource {
 		String requestedId = WebUtility.inputSanitizer(form.getFirst("engineId"));
 		String engineId = WebUtility.safePathSegment(requestedId);
 		String smss = form.getFirst("smss");
-		return ResourceUtility.respondAsAdmin(request, "update the smss of engine " + requestedId, user -> {
-			if (engineId == null || !SecurityEngineUtils.engineExists(engineId)) {
-				throw new IllegalArgumentException("Engine " + requestedId + " does not exist");
-			}
-			return EngineRouteResource.saveSmssFile(user, engineId, smss);
-		});
+		String smssHash = form.getFirst(SmssEditCopy.SMSS_HASH);
+		return ResourceUtility.respondAsAdmin(request, "update the smss of engine " + requestedId,
+				SecurityAdminUtils::getInstance, (user, adminUtils) -> {
+					if (engineId == null || !SecurityEngineUtils.engineExists(engineId)) {
+						throw new IllegalArgumentException("Engine " + requestedId + " does not exist");
+					}
+					return EngineRouteResource.saveSmssFile(user, adminUtils, engineId, smss, smssHash);
+				});
 	}
 
 	/**
