@@ -65,9 +65,12 @@ import prerna.auth.User;
 import prerna.auth.utils.SecurityEngineUtils;
 import prerna.engine.api.IModelEngine;
 import prerna.engine.impl.model.AbstractModelEngine;
+import prerna.engine.impl.model.ContextBudget;
+import prerna.engine.impl.model.ContextWindowGuard;
 import prerna.engine.impl.model.ModelPixelInvoker;
 import prerna.engine.impl.model.Room;
 import prerna.engine.impl.model.RoomUtils;
+import prerna.engine.impl.model.ServedContextWindow;
 import prerna.engine.impl.model.message.GoogleInteractionsState;
 import prerna.engine.impl.model.inferencetracking.ModelInferenceLogsUtils;
 import prerna.engine.impl.model.responses.AskModelEngineResponse;
@@ -306,6 +309,12 @@ public class AnthropicEndpoints {
 				return WebUtility.getResponse(AnthropicMessagesHelper.createErrorResponse("api_error",
 						"Unable to restore the room's Google Interactions history"), 500);
 			}
+			WindowGuard windowGuard = applyWindowGuard(engine, roomId, JOB_ID, dataMap, openAIMessages,
+					openAIFormat.get("tools"));
+			if (windowGuard.error() != null) {
+				return windowGuard.error();
+			}
+			openAIMessages = windowGuard.messages();
 			dataMap.put(AbstractModelEngine.FULL_PROMPT, openAIMessages);
 			dataMap.put("append_full_prompt", true);
 			classLogger.info("Anthropic-normalized-prompt::{}::messages={} chars={}", JOB_ID, openAIMessages.size(),
@@ -333,6 +342,12 @@ public class AnthropicEndpoints {
 				return WebUtility.getResponse(AnthropicMessagesHelper.createErrorResponse("api_error",
 						"Unable to restore the room's Google Interactions history"), 500);
 			}
+			WindowGuard windowGuard = applyWindowGuard(engine, roomId, JOB_ID, dataMap, openAIMessages,
+					openAIFormat.get("tools"));
+			if (windowGuard.error() != null) {
+				return windowGuard.error();
+			}
+			openAIMessages = windowGuard.messages();
 			dataMap.put(AbstractModelEngine.FULL_PROMPT, openAIMessages);
 			Gson gson = new GsonBuilder().setPrettyPrinting().create();
 			String openAIJson = gson.toJson(openAIMessages);
@@ -349,6 +364,72 @@ public class AnthropicEndpoints {
 			}
 			return handleStreamingRequest(engine, finalInsight, finalRoom, dataMap, SESSION_ID, JOB_ID, engineId,
 					response);
+		}
+	}
+
+	/** DIHelper key; {@code false} switches the context window guard off. */
+	private static final String CFG_CONTEXT_GUARD = "ANTHROPIC_CONTEXT_GUARD";
+
+	/** What the window guard decided: the messages to send, or the error to answer with. */
+	private record WindowGuard(List<Map<String, Object>> messages, Response error) {
+	}
+
+	/**
+	 * Keeps a request from outgrowing the model's context window. Claude Code believes in a 200,000 token window for a
+	 * model it does not know, so against a smaller one it keeps sending, and the model server truncates silently or
+	 * stalls. When the request will not fit, the oldest large tool results are elided; if it still will not fit, the
+	 * answer is Anthropic's own {@code prompt is too long} error, which makes the CLI compact and retry. Off when the
+	 * window is unknown. See {@link ContextWindowGuard}.
+	 */
+	private static WindowGuard applyWindowGuard(IModelEngine engine, String roomId, String jobId,
+			Map<String, Object> dataMap, List<Map<String, Object>> messages, Object tools) {
+		WindowGuard passThrough = new WindowGuard(messages, null);
+		if ("false".equalsIgnoreCase(Utility.getDIHelperProperty(CFG_CONTEXT_GUARD))) {
+			return passThrough;
+		}
+		int configured = engine.getContextWindow();
+		int served = ServedContextWindow.lookup(engine);
+		int window = configured > 0 && served > 0 ? Math.min(configured, served) : Math.max(configured, served);
+		if (window <= 0) {
+			return passThrough;
+		}
+		int reserve = ContextBudget.reserve(dataMap.get("max_tokens"), engine.getMaxTokens(), window);
+		int toolChars = tools == null ? 0 : GSON.toJson(tools).length();
+		ContextWindowGuard.Outcome outcome = ContextWindowGuard.fit(messages, toolChars, window, reserve,
+				ContextWindowGuard.tokensPerChar(roomId));
+		if (outcome.elided() > 0) {
+			classLogger.info("Anthropic-context-guard::{}::elided={} estimate={}=>{} maxInput={} window={}", jobId,
+					outcome.elided(), outcome.estimatedBefore(), outcome.estimatedAfter(), outcome.maxInputTokens(),
+					window);
+		}
+		if (outcome.overLimit()) {
+			classLogger.warn("Anthropic-context-guard::{}::too-long estimate={} maxInput={} window={}", jobId,
+					outcome.estimatedAfter(), outcome.maxInputTokens(), window);
+			return new WindowGuard(messages, WebUtility.getResponse(
+					AnthropicMessagesHelper.createErrorResponse("invalid_request_error", outcome.tooLongMessage()),
+					400));
+		}
+		return new WindowGuard(outcome.messages(), null);
+	}
+
+	/** Teaches the guard this room's characters-to-tokens ratio from the provider's real input token count. */
+	@SuppressWarnings("unchecked")
+	private static void recordWindowUsage(Room room, Map<String, Object> dataMap, Integer inputTokens,
+			Integer cacheReadTokens, Integer cacheCreationTokens) {
+		if (room == null || inputTokens == null) {
+			return;
+		}
+		try {
+			long total = (long) inputTokens + (cacheReadTokens == null ? 0 : cacheReadTokens)
+					+ (cacheCreationTokens == null ? 0 : cacheCreationTokens);
+			Object prompt = dataMap.get(AbstractModelEngine.FULL_PROMPT);
+			Object tools = dataMap.get("tools");
+			long chars = ContextWindowGuard.requestChars(
+					prompt instanceof List ? (List<Map<String, Object>>) prompt : null,
+					tools == null ? 0 : GSON.toJson(tools).length());
+			ContextWindowGuard.recordUsage(room.getId(), chars, total);
+		} catch (RuntimeException e) {
+			classLogger.debug("Could not record context usage for the window guard", e);
 		}
 	}
 
@@ -503,6 +584,8 @@ public class AnthropicEndpoints {
 											if (ccT instanceof Number) {
 												capturedCacheCreationTokens = ((Number) ccT).intValue();
 											}
+											recordWindowUsage(FINAL_ROOM, FINAL_DATAMAP, capturedInputTokens,
+													capturedCacheReadTokens, capturedCacheCreationTokens);
 											continue;
 										}
 
